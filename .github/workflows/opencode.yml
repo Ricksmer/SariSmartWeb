@@ -1,0 +1,175 @@
+name: GAEO Cloud Agent (SariSmartWeb)
+
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: 'Task for GAEO'
+        required: true
+        type: string
+        default: 'Inspect this repository and summarize its current state.'
+      model:
+        description: 'OpenCode model'
+        required: true
+        type: choice
+        options:
+          - opencode/nemotron-3.5-super-vl-free
+          - opencode/flint-40b-free
+          - opencode/mimo-v2.6-flash-free
+          - opencode/hy4-flash-free
+        default: opencode/nemotron-3.5-super-vl-free
+
+concurrency:
+  group: gaeo-${{ github.event.issue.number || github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  opencode:
+    if: |
+      (github.event_name == 'workflow_dispatch' && github.actor == 'Ricksmer') ||
+      (github.event_name == 'issues' && github.actor == 'Ricksmer' && (contains(github.event.issue.body, '/oc') || contains(github.event.issue.body, '/opencode'))) ||
+      (github.event_name == 'issue_comment' && github.actor == 'Ricksmer' && (contains(github.event.comment.body, '/oc') || contains(github.event.comment.body, '/opencode')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve task
+        id: task
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          MANUAL_PROMPT: ${{ inputs.prompt }}
+          MANUAL_MODEL: ${{ inputs.model }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          DEFAULT_MODEL="opencode/nemotron-3.5-super-vl-free"
+          MODEL="${MANUAL_MODEL:-$DEFAULT_MODEL}"
+          ROLE="manager"
+          TARGET_ISSUE="${ISSUE_NUMBER:-}"
+          BRANCH="ai/task-${ISSUE_NUMBER:-$RUN_ID}-${RUN_ID}"
+          TEXT="${COMMENT_BODY:-$ISSUE_BODY}"
+          PICKED_MODEL=$(printf '%s' "$TEXT" | sed -nE 's/.*\[model:((opencode|google|anthropic|openai)\/[a-zA-Z0-9._-]+)\].*/\1/p' | head -n 1 || true)
+          if [ -n "$PICKED_MODEL" ]; then MODEL="$PICKED_MODEL"; fi
+          PICKED_ROLE=$(printf '%s' "$TEXT" | sed -nE 's/.*\[role:(gaeo|manager)\].*/\1/p' | head -n 1 || true)
+          if [ -n "$PICKED_ROLE" ]; then ROLE="$PICKED_ROLE"; fi
+          CLEAN=$(printf '%s' "${TEXT:-$MANUAL_PROMPT}" | sed -E 's/\[model:[^]]+\]//g; s/\[role:[^]]+\]//g; s/(^|[[:space:]])\/(oc|opencode)([[:space:]]|$)/\1/g')
+          if [ "$ROLE" = "gaeo" ]; then
+            PERSONA="You are GAEO, Ricksmer's personal AI assistant."
+          else
+            PERSONA="You are the SariSmartWeb Manager, the dedicated floor boss for SariSmartWeb."
+          fi
+          PROMPT="${PERSONA}
+
+          Task:
+          ${CLEAN}
+
+          Instructions: Inspect files, make clean edits (never commit .env or secrets), and reply concisely in plain English."
+          echo "model=${MODEL}" >> "$GITHUB_OUTPUT"
+          echo "role=${ROLE}" >> "$GITHUB_OUTPUT"
+          echo "issue=${TARGET_ISSUE}" >> "$GITHUB_OUTPUT"
+          echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
+          { echo "prompt<<__EOF__"; echo "$PROMPT"; echo "__EOF__"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.opencode
+          key: opencode-bin-${{ runner.os }}-v1
+      - name: Install OpenCode
+        run: |
+          if [ ! -x "$HOME/.opencode/bin/opencode" ]; then curl -fsSL https://opencode.ai/install | bash; fi
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+      - name: Run OpenCode
+        env:
+          OPENCODE_CONFIG_CONTENT: '{"autoupdate":false,"permission":{"edit":"allow","bash":"allow","webfetch":"allow","external_directory":"allow","doom_loop":"allow"}}'
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MODEL: ${{ steps.task.outputs.model }}
+          PROMPT: ${{ steps.task.outputs.prompt }}
+          BRANCH: ${{ steps.task.outputs.branch }}
+        run: |
+          set -euo pipefail
+          git checkout -b "$BRANCH"
+          opencode run --model "$MODEL" --format json --auto "$PROMPT" > /tmp/oc.jsonl 2>/tmp/oc.err
+          jq -Rr 'fromjson? | select(.type == "text") | (.part.text // .text // empty)' /tmp/oc.jsonl > /tmp/oc.txt || true
+          if [ ! -s /tmp/oc.txt ]; then cat /tmp/oc.err > /tmp/oc.txt; fi
+      - name: Commit, open PR, deploy live preview, and reply
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ISSUE_NUM: ${{ steps.task.outputs.issue }}
+          BRANCH: ${{ steps.task.outputs.branch }}
+          MODEL: ${{ steps.task.outputs.model }}
+          ROLE: ${{ steps.task.outputs.role }}
+        run: |
+          set -euo pipefail
+          git config user.name "gaeo-agent[bot]"
+          git config user.email "gaeo-agent[bot]@users.noreply.github.com"
+          PR_URL=""
+          PREVIEW_URL=""
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git reset -- .env '**/.env' 2>/dev/null || true
+            if [ -n "$(git diff --cached --name-only)" ]; then
+              git commit -m "feat(ai): update from GAEO${ISSUE_NUM:+ (#${ISSUE_NUM})}"
+              git push -u origin "$BRANCH"
+              if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
+                DEPLOY_DIR=""
+                if [ -f package.json ]; then
+                  (npm ci --no-audit --no-fund >/dev/null 2>&1 || npm install --no-audit --no-fund >/dev/null 2>&1) || true
+                  npm run build >/dev/null 2>&1 || true
+                  for d in dist build out public; do if [ -d "$d" ] && [ -f "$d/index.html" ]; then DEPLOY_DIR="$d"; break; fi; done
+                elif [ -f index.html ]; then
+                  mkdir -p /tmp/site-preview
+                  cp -r . /tmp/site-preview/ 2>/dev/null || true
+                  rm -rf /tmp/site-preview/.git /tmp/site-preview/.github /tmp/site-preview/node_modules
+                  DEPLOY_DIR="/tmp/site-preview"
+                fi
+                if [ -n "$DEPLOY_DIR" ]; then
+                  PROJ_SLUG="$(echo 'SariSmartWeb-preview' | tr '[:upper:]_' '[:lower:]-' | sed 's/[^a-z0-9-]//g' | cut -c1-48)"
+                  CLOUDFLARE_API_TOKEN="$CF_TOKEN" CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT" npx --yes wrangler@3 pages project create "$PROJ_SLUG" --production-branch main >/dev/null 2>&1 || true
+                  DEPLOY_OUT=$(CLOUDFLARE_API_TOKEN="$CF_TOKEN" CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT" npx --yes wrangler@3 pages deploy "$DEPLOY_DIR" --project-name "$PROJ_SLUG" --branch "$(echo "$BRANCH" | tr '/_' '--' | cut -c1-48)" 2>&1 || true)
+                  PREVIEW_URL=$(printf '%s' "$DEPLOY_OUT" | grep -Eo 'https://[a-zA-Z0-9.-]+\.pages\.dev' | head -n 1 || true)
+                fi
+              fi
+              PR_BODY="Generated by GAEO (`${MODEL}`)."
+              if [ -n "$PREVIEW_URL" ]; then
+                PR_BODY="${PR_BODY}
+
+          **Live Preview:** ${PREVIEW_URL}"
+              fi
+              PR_URL=$(gh pr create --base main --head "$BRANCH" --title "GAEO: ${ISSUE_NUM:+Resolve #${ISSUE_NUM}}" --body "$PR_BODY")
+            fi
+          fi
+          REPLY=$(sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' /tmp/oc.txt | tail -c 12000 || true)
+          TITLE="GAEO"
+          if [ "$ROLE" = "manager" ]; then TITLE="SariSmartWeb Manager"; fi
+          SUMMARY="[role:${ROLE}]
+          ### ${TITLE} (`${MODEL}`)
+          "
+          if [ -n "$PR_URL" ]; then SUMMARY="${SUMMARY}
+          **Pull Request created:** ${PR_URL}
+          "; fi
+          if [ -n "$PREVIEW_URL" ]; then SUMMARY="${SUMMARY}
+          **Live Preview:** ${PREVIEW_URL}
+          "; fi
+          SUMMARY="${SUMMARY}
+          ${REPLY}"
+          if [ -n "$ISSUE_NUM" ]; then gh issue comment "$ISSUE_NUM" --body "$SUMMARY"; fi
